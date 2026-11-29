@@ -1,15 +1,18 @@
-# ---- Gold CFD Bot, SELL-ONLY (Bitget CFD data): 1H + 30M + 15M ----
+# ---- Gold CFD Bot (Bitget CFD data): 1H + 30M + 15M, ONE direction per bot ----
 # Two paper streams per timeframe:
-#   BASELINE = your original rules, takes every signal. SILENT (weekly summary only).
-#   MAIN     = original rules + STEP RULE + STOP-LOSS BLOCK. Only MAIN sends Telegram messages.
-# Same entry / SL / TP for both streams. One trade at a time per stream per timeframe.
+#   BASELINE = your existing rules (silent, only counted in the weekly summary)
+#   MAIN     = existing rules + step rule + stop-loss block (sends Telegram messages)
+# Run one copy as the SELL bot and a second copy as the BUY bot (BOT_DIRECTION).
 #
 # Env vars:
+#   BOT_DIRECTION                 sell or buy (required)
 #   BITGET_API_KEY, BITGET_API_SECRET, BITGET_API_PASSPHRASE   (READ-ONLY key)
+#   TELEGRAM_BOT_TOKEN            (TELEGRAM_BOT_TOKEN_EXCHANGE also accepted)
+#   TELEGRAM_CHAT_ID              (TELEGRAM_CHAT_ID_EXCHANGE also accepted)
+#   DB_PATH                       (optional, e.g. /data/gold_sell.db)
 #   CFD_SYMBOL                    (optional: XAUUSD, XAUUSD.s or XAUUSD.pro)
-#   TELEGRAM_CHAT_ID_EXCHANGE     (required)
-#   TELEGRAM_BOT_TOKEN_EXCHANGE   (optional, defaults to TELEGRAM_BOT_TOKEN)
-#   DB_PATH_EXCHANGE              (optional, e.g. /data/gold_exchange.db)
+#   CANDLE_SIDE                   (optional override: sell or buy)
+#   ENABLE_COMMANDS               (optional, "true" ONLY with its own Telegram bot token)
 # requirements.txt: requests
 
 import os
@@ -22,17 +25,8 @@ import requests
 from urllib.parse import urlencode
 from datetime import datetime, timedelta, timezone
 
-# ================= NEW RULE SETTINGS =================
-STEP_WINDOW = 5                                        # step rule: look at this many candles right before c1
-BLOCK_LIFT_CANDLES = {"15M": 2, "30M": 1, "1H": 1}     # straight falling candles after a stop-loss that lift the block
-RESET_GAP = 0.10                                       # reset pair: c2 open must be within this of c1 close
-RESET_CLOSE_BACK = 0.30                                # reset pair: c2 must close at least this far below c1 close
-EPS = 1e-9                                             # float safety for the two values above
-# =====================================================
-
 BASE_URL = "https://api.bitget.com"
 SYMBOL_CANDIDATES = ["XAUUSD", "XAUUSD.s", "XAUUSD.pro"]
-CANDLE_SIDE = "sell"          # bid-based candles, because signals are sells
 
 CANDLE_LOOKBACK = 30
 RUNUP_WINDOW = 12
@@ -40,28 +34,48 @@ MONITOR_INTERVAL_SECONDS = 20
 SUMMARY_CHECK_INTERVAL_SECONDS = 3600
 DIVIDER = "━━━━━━━━━━━━"
 
+# ---- settings for the two new rules ----
+STEP_WINDOW = 5               # step rule: look at the 5 candles right before candle 1
+RESET_OPEN_TOLERANCE = 0.10   # reset pair: candle 2 opens within this of candle 1's close
+RESET_MIN_BACK = 0.30         # reset pair: candle 2 closes at least this far back inside candle 1
+
 TIMEFRAMES = [
     {"name": "15M", "label": "15M SCALPING", "tf": "15m", "minutes": 15,
-     "min_runup": 20, "top_lookback": 20, "tolerance": 0.10, "min_close_back": 0.70,
-     "sl": 10, "tps": [10], "scan_window": 2, "max_age": 4},
+     "min_runup": 15, "top_lookback": 8, "tolerance": 0.30, "min_close_back": 0.30,
+     "block_size": 2,
+     "sl": 10, "tps": [12], "scan_window": 4, "max_age": 5},
     {"name": "30M", "label": "30M SCALPING", "tf": "30m", "minutes": 30,
-     "min_runup": 30, "top_lookback": 10, "tolerance": 0.20, "min_close_back": 0.70,
-     "sl": 10, "tps": [10, 20], "scan_window": 3, "max_age": 6},
+     "min_runup": 20, "top_lookback": 6, "tolerance": 0.30, "min_close_back": 0.30,
+     "block_size": 1,
+     "sl": 10, "tps": [10, 20], "scan_window": 5, "max_age": 10},
     {"name": "1H", "label": "1H", "tf": "1h", "minutes": 60,
-     "min_runup": 40, "top_lookback": 5, "tolerance": 0.30, "min_close_back": 0.70,
-     "sl": 10, "tps": [15, 25], "scan_window": 5, "max_age": 10},
+     "min_runup": 25, "top_lookback": 5, "tolerance": 0.30, "min_close_back": 0.30,
+     "block_size": 1,
+     "sl": 10, "tps": [15, 20], "scan_window": 5, "max_age": 10},
 ]
 TF_BY_NAME = {t["name"]: t for t in TIMEFRAMES}
 
 TOKEN = CHAT = DB_PATH = None
 API_KEY = API_SECRET = API_PASS = None
 SYMBOL = None
+DIRECTION = None              # "sell" or "buy"
+CANDLE_SIDE = None
 COMMANDS_ENABLED = False
 LAST_30M_MODE = None
 
 
 def log(msg):
     print(f"[{datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S}] {msg}", flush=True)
+
+
+def env(*names, default=None):
+    for n in names:
+        v = os.environ.get(n)
+        if v and v.strip():
+            return v.strip()
+    if default is not None:
+        return default
+    raise KeyError(f"Missing environment variable: {names[0]}")
 
 
 # ---------------- DATABASE ----------------
@@ -80,17 +94,23 @@ def db(sql, params=(), fetch=False):
 def init_db():
     db("""CREATE TABLE IF NOT EXISTS trades (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            timeframe TEXT, entry REAL, sl REAL, tp1 REAL, tp2 REAL,
+            stream TEXT DEFAULT 'MAIN', timeframe TEXT, direction TEXT,
+            entry REAL, sl REAL, tp1 REAL, tp2 REAL,
             tp1_hit INTEGER DEFAULT 0, status TEXT DEFAULT 'open',
             outcome TEXT, signal_time TEXT, opened_at TEXT, closed_at TEXT,
-            msg_id INTEGER, variant TEXT DEFAULT 'BASELINE')""")
-    for col in ("msg_id INTEGER", "variant TEXT DEFAULT 'BASELINE'"):   # upgrade an older database
-        try:
-            db(f"ALTER TABLE trades ADD COLUMN {col}")
-        except sqlite3.OperationalError:
-            pass                                                         # column already exists
+            msg_id INTEGER)""")
+    cols = [r["name"] for r in db("PRAGMA table_info(trades)", fetch=True)]
+    for col, ddl in (("stream", "TEXT DEFAULT 'MAIN'"), ("direction", "TEXT"), ("msg_id", "INTEGER")):
+        if col not in cols:
+            db(f"ALTER TABLE trades ADD COLUMN {col} {ddl}")
     db("CREATE TABLE IF NOT EXISTS signal_log (signal_key TEXT PRIMARY KEY)")
     db("CREATE TABLE IF NOT EXISTS bot_meta (key TEXT PRIMARY KEY, value TEXT)")
+    db("""CREATE TABLE IF NOT EXISTS blocks (
+            timeframe TEXT PRIMARY KEY, active INTEGER, count INTEGER,
+            start_ms INTEGER, last_ts INTEGER)""")
+    db("""CREATE TABLE IF NOT EXISTS skips (
+            timeframe TEXT, kind TEXT, candle_ts INTEGER, created_at TEXT,
+            PRIMARY KEY (timeframe, kind, candle_ts))""")
 
 
 def get_meta(key):
@@ -99,11 +119,7 @@ def get_meta(key):
 
 
 def set_meta(key, value):
-    db("INSERT OR REPLACE INTO bot_meta (key, value) VALUES (?, ?)", (key, str(value)))
-
-
-def bump(key):
-    set_meta(key, int(get_meta(key) or 0) + 1)
+    db("INSERT OR REPLACE INTO bot_meta (key, value) VALUES (?, ?)", (key, value))
 
 
 def signaled(key):
@@ -114,24 +130,25 @@ def log_signal(key):
     db("INSERT OR IGNORE INTO signal_log (signal_key) VALUES (?)", (key,))
 
 
-def insert_trade(variant, tf, entry, sl, tp1, tp2, signal_time):
-    return db("""INSERT INTO trades (variant, timeframe, entry, sl, tp1, tp2, signal_time, opened_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-              (variant, tf, entry, sl, tp1, tp2, str(signal_time), datetime.now(timezone.utc).isoformat()))
+def insert_trade(stream, tf, entry, sl, tp1, tp2, signal_time):
+    return db("""INSERT INTO trades (stream, timeframe, direction, entry, sl, tp1, tp2, signal_time, opened_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+              (stream, tf, DIRECTION, entry, sl, tp1, tp2, str(signal_time),
+               datetime.now(timezone.utc).isoformat()))
 
 
 def set_msg_id(trade_id, msg_id):
     db("UPDATE trades SET msg_id=? WHERE id=?", (msg_id, trade_id))
 
 
-def open_trades(tf=None, variant=None):
+def open_trades(tf=None, stream=None):
     sql, params = "SELECT * FROM trades WHERE status='open'", []
     if tf:
         sql += " AND timeframe=?"
         params.append(tf)
-    if variant:
-        sql += " AND variant=?"
-        params.append(variant)
+    if stream:
+        sql += " AND stream=?"
+        params.append(stream)
     return db(sql, tuple(params), fetch=True)
 
 
@@ -144,37 +161,28 @@ def tp1_hit(trade_id, new_sl):
     db("UPDATE trades SET tp1_hit=1, sl=? WHERE id=?", (new_sl, trade_id))
 
 
-def stats(since, tf, variant):
-    rows = db("SELECT outcome FROM trades WHERE timeframe=? AND variant=? AND closed_at>=?",
-              (tf, variant, since.isoformat()), fetch=True)
+def stats(since, tf, stream):
+    rows = db("SELECT outcome FROM trades WHERE timeframe=? AND stream=? AND closed_at>=?",
+              (tf, stream, since.isoformat()), fetch=True)
     o = [r["outcome"] for r in rows]
     return {"total": len(o), "tp": o.count("TP"), "tp2": o.count("TP2"),
             "be": o.count("BREAKEVEN"), "sl": o.count("SL")}
 
 
-# ---------------- STOP-LOSS BLOCK STATE (saved in the database) ----------------
-def blk_key(name, field):
-    return f"blk_sell_{field}_{name}"
+def record_skip(tf, kind, candle_ts):
+    db("INSERT OR IGNORE INTO skips (timeframe, kind, candle_ts, created_at) VALUES (?, ?, ?, ?)",
+       (tf, kind, candle_ts, datetime.now(timezone.utc).isoformat()))
 
 
-def blk_get(name):
-    """Returns (blocked, count, since_ms, last_counted_candle_open_ms)."""
-    return (get_meta(blk_key(name, "on")) == "1",
-            int(get_meta(blk_key(name, "count")) or 0),
-            int(get_meta(blk_key(name, "since")) or 0),
-            int(get_meta(blk_key(name, "last")) or 0))
-
-
-def blk_set(name, on, count, since, last):
-    set_meta(blk_key(name, "on"), "1" if on else "0")
-    set_meta(blk_key(name, "count"), count)
-    set_meta(blk_key(name, "since"), since)
-    set_meta(blk_key(name, "last"), last)
+def count_skips(since, tf, kind):
+    rows = db("SELECT COUNT(*) AS n FROM skips WHERE timeframe=? AND kind=? AND created_at>=?",
+              (tf, kind, since.isoformat()), fetch=True)
+    return rows[0]["n"]
 
 
 # ---------------- TELEGRAM ----------------
 def send_telegram(message, reply_to=None):
-    """Sends a message. Returns the Telegram message id (or None)."""
+    """Sends a message. Returns the Telegram message id (or None). Logs any failure."""
     url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
     payload = {"chat_id": CHAT, "text": message, "parse_mode": "Markdown"}
     if reply_to:
@@ -182,16 +190,14 @@ def send_telegram(message, reply_to=None):
         payload["allow_sending_without_reply"] = True
     try:
         r = requests.post(url, data=payload, timeout=10)
-        return (r.json().get("result") or {}).get("message_id")
+        j = r.json()
     except Exception as e:
-        log(f"[Telegram error] {e}")
+        log(f"[Telegram error] {type(e).__name__}: {e}")
         return None
-
-
-def notify(t, message):
-    """Only MAIN trades send Telegram messages. BASELINE trades stay silent."""
-    if t.get("variant") == "MAIN":
-        send_telegram(message, reply_to=t.get("msg_id"))
+    if not j.get("ok"):
+        log(f"[Telegram FAILED] {j.get('error_code')}: {j.get('description')}")
+        return None
+    return j["result"]["message_id"]
 
 
 def money(x):
@@ -200,15 +206,22 @@ def money(x):
 
 def tag(t):
     """e.g. GOLD 30M · SELL · #12"""
-    return f"📊 *GOLD {t['timeframe']}* · SELL · #{t['id']}"
+    return f"📊 *GOLD {t['timeframe']}* · {DIRECTION.upper()} · #{t['id']}"
 
 
 def result_line(t, price):
-    return f"Entry `{t['entry']:.2f}` → Exit `{price:.2f}`\nResult: *{money(t['entry'] - price)}*"
+    move = (t["entry"] - price) if DIRECTION == "sell" else (price - t["entry"])
+    return f"Entry `{t['entry']:.2f}` → Exit `{price:.2f}`\nResult: *{money(move)}*"
+
+
+def notify(t, text):
+    """Only MAIN trades send Telegram messages. BASELINE trades are silent."""
+    if t["stream"] == "MAIN":
+        send_telegram(text, reply_to=t.get("msg_id"))
 
 
 def check_commands():
-    """/close <id> in the channel. Only active when a separate Telegram bot token is set."""
+    """/close <id> in the channel. Only active when ENABLE_COMMANDS=true."""
     if not COMMANDS_ENABLED:
         return
     offset = get_meta("telegram_update_offset")
@@ -336,16 +349,17 @@ def pick_source():
             log(f"[SOURCE] {SYMBOL}: no candles returned")
             return False
         when = datetime.fromtimestamp(c[-1][0] / 1000, timezone.utc).strftime("%m-%d %H:%M")
-        log(f"[SOURCE] Using {SYMBOL}. Latest closed 15M candle {when} UTC, close {c[-1][4]:.2f}")
+        log(f"[SOURCE] Using {SYMBOL} ({DIRECTION} bot, '{CANDLE_SIDE}' candles). "
+            f"Latest closed 15M candle {when} UTC, close {c[-1][4]:.2f}")
         return True
     except Exception as e:
         log(f"[SOURCE] candle test failed for {SYMBOL}: {type(e).__name__}: {str(e)[:150]}")
         return False
 
 
-# ---------------- STRATEGY (sell-only) ----------------
+# ---------------- BASELINE RULES (your existing logic, unchanged) ----------------
 def step_filter(direction, candle1, candle2, min_close_back):
-    """ORIGINAL rule 6 check (unchanged). Returns (ok, reason). Candles are [ts, open, high, low, close]."""
+    """Candle 1 colour + candle 2 closing back. Candles are [ts, open, high, low, close]."""
     open1, close1 = candle1[1], candle1[4]
     close2 = candle2[4]
     if direction == "sell":
@@ -361,96 +375,137 @@ def step_filter(direction, candle1, candle2, min_close_back):
     return True, f"step ok, back {back:.2f}"
 
 
-def evaluate(tf, candles):
-    """Your ORIGINAL sell rules (unchanged logic). candles = closed candles, last one is c2.
-    Returns (fired, reason)."""
+def check_setup(tf, candles):
+    """Returns (ok, message). Candles are [ts, o, h, l, c], oldest first."""
     closes = [c[4] for c in candles]
     c1, c2 = len(candles) - 2, len(candles) - 1
     close1, open2, close2 = candles[c1][4], candles[c2][1], candles[c2][4]
-    prior_high = max(closes[c1 - tf["top_lookback"]:c1])
-    runup = close1 - min(closes[c1 - RUNUP_WINDOW:c1])
     gap = abs(close1 - open2)
-    lowest_prev = min(closes[c2 - RUNUP_WINDOW:c2])
+    lb = tf["top_lookback"]
 
-    if close1 <= prior_high:
-        return False, f"close1 {close1:.2f} not above prior {tf['top_lookback']} ({prior_high:.2f})"
-    if runup < tf["min_runup"]:
-        return False, f"run-up {runup:.2f} below {tf['min_runup']}"
+    if DIRECTION == "sell":
+        prior = max(closes[c1 - lb:c1])
+        if close1 <= prior:
+            return False, f"close1 {close1:.2f} not above prior {lb} ({prior:.2f})"
+        move = close1 - min(closes[c1 - RUNUP_WINDOW:c1])
+        word = "run-up"
+    else:
+        prior = min(closes[c1 - lb:c1])
+        if close1 >= prior:
+            return False, f"close1 {close1:.2f} not below prior {lb} ({prior:.2f})"
+        move = max(closes[c1 - RUNUP_WINDOW:c1]) - close1
+        word = "run-down"
+
+    if move < tf["min_runup"]:
+        return False, f"{word} {move:.2f} below {tf['min_runup']}"
     if gap > tf["tolerance"]:
         return False, f"gap {gap:.2f} above {tf['tolerance']}"
-    if close2 < lowest_prev:
-        return False, f"candle 2 close {close2:.2f} is the lowest of the last {RUNUP_WINDOW} ({lowest_prev:.2f})"
-    ok, why = step_filter("sell", candles[c1], candles[c2], tf["min_close_back"])
+
+    if DIRECTION == "sell":
+        lowest_prev = min(closes[c2 - RUNUP_WINDOW:c2])
+        if close2 < lowest_prev:
+            return False, f"candle 2 close {close2:.2f} is the lowest of the last {RUNUP_WINDOW} ({lowest_prev:.2f})"
+    else:
+        highest_prev = max(closes[c2 - RUNUP_WINDOW:c2])
+        if close2 > highest_prev:
+            return False, f"candle 2 close {close2:.2f} is the highest of the last {RUNUP_WINDOW} ({highest_prev:.2f})"
+
+    ok, why = step_filter(DIRECTION, candles[c1], candles[c2], tf["min_close_back"])
     if not ok:
         return False, f"step filter: {why}"
     return True, f"gap {gap:.2f}, {why}"
 
 
-# ---------------- NEW RULE 1: STEP RULE ----------------
-def step_rule_ok(candles):
-    """Among the STEP_WINDOW candles right before c1 there must be two NEIGHBOURING bullish candles
-    where the second closes higher than the first (anywhere inside the window)."""
+# ---------------- NEW RULE 1: STEP RULE (MAIN stream only) ----------------
+def step_rule(candles):
+    """Among the STEP_WINDOW candles right before candle 1 there must be two NEIGHBOURING
+    candles of the fade colour (bullish for sell, bearish for buy) where the second closes
+    further in that direction than the first. Returns (ok, message)."""
     c1 = len(candles) - 2
-    pre = candles[max(0, c1 - STEP_WINDOW):c1]
-    for a, b in zip(pre, pre[1:]):
-        if a[4] > a[1] and b[4] > b[1] and b[4] > a[4]:
-            return True
-    return False
+    window = candles[c1 - STEP_WINDOW:c1]
+    for i in range(len(window) - 1):
+        a, b = window[i], window[i + 1]
+        if DIRECTION == "sell":
+            hit = a[4] > a[1] and b[4] > b[1] and b[4] > a[4]
+        else:
+            hit = a[4] < a[1] and b[4] < b[1] and b[4] < a[4]
+        if hit:
+            n = len(window) - i
+            return True, f"step found (candles {n} and {n - 1} before c1)"
+    colour = "bullish" if DIRECTION == "sell" else "bearish"
+    return False, f"no two neighbouring {colour} candles stepping the right way in the {STEP_WINDOW} before c1"
 
 
-# ---------------- NEW RULE 2: STOP-LOSS BLOCK ----------------
-def reset_pair(tf, candles):
-    """Last two candles look like a sell signal pair: c1 bullish, c2 opens within RESET_GAP of c1's
-    close and closes at least RESET_CLOSE_BACK below it. Nothing else is checked."""
-    if len(candles) < 2:
+# ---------------- NEW RULE 2: STOP-LOSS BLOCK (MAIN stream only) ----------------
+def get_block(tf):
+    rows = db("SELECT * FROM blocks WHERE timeframe=?", (tf,), fetch=True)
+    return rows[0] if rows else None
+
+
+def start_block(tf, start_ms):
+    db("INSERT OR REPLACE INTO blocks (timeframe, active, count, start_ms, last_ts) VALUES (?, 1, 0, ?, NULL)",
+       (tf, int(start_ms)))
+
+
+def save_block(tf, active, count, last_ts):
+    db("UPDATE blocks SET active=?, count=?, last_ts=? WHERE timeframe=?", (active, count, last_ts, tf))
+
+
+def moves_blocked_way(c):
+    """Sell block: a falling candle counts. Buy block: a rising candle counts."""
+    return c[4] < c[1] if DIRECTION == "sell" else c[4] > c[1]
+
+
+def is_reset_pair(c1, c2):
+    """c1 in the fade colour, c2 opens within RESET_OPEN_TOLERANCE of c1's close and
+    closes at least RESET_MIN_BACK back inside c1. Nothing else is checked."""
+    o1, cl1, o2, cl2 = c1[1], c1[4], c2[1], c2[4]
+    if round(abs(o2 - cl1), 2) > RESET_OPEN_TOLERANCE:
         return False
-    c1, c2 = candles[-2], candles[-1]
-    if c2[0] - c1[0] != tf["minutes"] * 60000:
-        return False
-    if abs(c1[4] - c2[1]) > RESET_GAP + EPS:
-        return False
-    return c1[4] > c1[1] and (c1[4] - c2[4]) >= RESET_CLOSE_BACK - EPS
-
-
-def start_block(name):
-    """Called when a MAIN trade hits its stop-loss (a real SL, not breakeven)."""
-    blk_set(name, True, 0, int(time.time() * 1000), 0)
-    log(f"{name} sell block started (needs {BLOCK_LIFT_CANDLES[name]} straight falling candles)")
+    if DIRECTION == "sell":
+        return cl1 > o1 and round(cl1 - cl2, 2) >= RESET_MIN_BACK
+    return cl1 < o1 and round(cl2 - cl1, 2) >= RESET_MIN_BACK
 
 
 def update_block(tf, candles):
-    """Runs once per closed candle (candles[-1] = the candle that just closed).
-    Returns True if the sell block is still on after this candle."""
-    name, tf_ms = tf["name"], tf["minutes"] * 60000
-    on, count, since, last = blk_get(name)
-    if not on:
-        return False
-    open_ts = candles[-1][0]
-    if last == open_ts or open_ts + tf_ms <= since:     # already counted, or closed before the stop-loss
-        return True
+    """Feed the newest closed candle to an active block. Returns a log note or None."""
+    name = tf["name"]
+    blk = get_block(name)
+    if not blk or not blk["active"]:
+        return None
+    tf_ms = tf["minutes"] * 60000
+    c1, c2 = candles[-2], candles[-1]
+    ts = c2[0]
+    first_full = (blk["start_ms"] // tf_ms + 1) * tf_ms     # the next FULL candle after the stop-loss
+    if ts < first_full:
+        return None                                         # candle in progress at the stop-loss: not counted
+    if blk["last_ts"] is not None and ts <= blk["last_ts"]:
+        return None                                         # already processed
+    expected = first_full if blk["last_ts"] is None else blk["last_ts"] + tf_ms
+    needed = tf["block_size"]
+    count = blk["count"]
 
-    if (open_ts - last > tf_ms) if last else (open_ts > since):
-        count, why = 0, "candle missed"                 # the candle does not count
-    elif reset_pair(tf, candles):
-        count, why = 0, "reset pair"                    # the triggering candle does not count
-    elif candles[-1][4] < candles[-1][1]:
-        count, why = count + 1, "falling"
+    if ts > expected:
+        count, note = 0, "candle missed, count reset to 0"
+    elif c1[0] == ts - tf_ms and is_reset_pair(c1, c2):
+        count, note = 0, "reset pair, count reset to 0 (candle not counted)"
+    elif moves_blocked_way(c2):
+        count += 1
+        note = f"straight candle {count}/{needed}"
     else:
-        count, why = 0, "not falling"
+        count, note = 0, "candle did not move the blocked way, count reset to 0"
 
-    need = BLOCK_LIFT_CANDLES[name]
-    if count >= need:
-        blk_set(name, False, 0, 0, 0)
-        log(f"{name} sell block lifted after {need} straight falling candle(s)")
-        return False
-    blk_set(name, True, count, since, open_ts)
-    log(f"{name} sell block: {count}/{need} ({why})")
-    return True
+    active = 1
+    if count >= needed:
+        active = 0
+        note += ", BLOCK LIFTED"
+    save_block(name, active, count, ts)
+    return note
 
 
 # ---------------- SCAN ----------------
 def scan(tf):
-    """True = scan finished (signal or not). False = data problem, retry inside the window."""
+    """True = scan finished. False = data problem, retry inside the window."""
     name = tf["name"]
     try:
         candles = fetch_candles(tf)
@@ -462,95 +517,93 @@ def scan(tf):
         return False
 
     tf_ms = tf["minutes"] * 60000
-    c1, c2 = len(candles) - 2, len(candles) - 1
-    ts = candles[c2][0]
+    ts = candles[-1][0]
     when = datetime.fromtimestamp(ts / 1000, timezone.utc).strftime("%m-%d %H:%M")
-    age = (time.time() * 1000 - (ts + tf_ms)) / 60000
     tag_ = f"{name} [{when}]"
 
+    note = update_block(tf, candles)          # the block counts every closed candle
+    if note:
+        log(f"{tag_} block: {note}")
+
+    age = (time.time() * 1000 - (ts + tf_ms)) / 60000
     if age > tf["max_age"]:
         log(f"{tag_} skipped: candle closed {age:.0f} min ago, too old")
         return True
-
-    blocked = update_block(tf, candles)                 # count this candle toward the block (MAIN only uses it)
-
-    bkey, mkey = f"{name}-{ts}", f"M-{name}-{ts}"
-    base_todo = not open_trades(name, "BASELINE") and not signaled(bkey)
-    main_todo = not open_trades(name, "MAIN") and not signaled(mkey)
-    if not (base_todo or main_todo):
-        log(f"{tag_} scan skipped: trades open or already signaled")
-        return True
-    if candles[c2][0] - candles[c1][0] != tf_ms:
+    if candles[-1][0] - candles[-2][0] != tf_ms:
         log(f"{tag_} skipped: candles 1 and 2 are not consecutive (market break)")
         return True
 
-    fired, why = evaluate(tf, candles)
-    if not fired:
-        log(f"{tag_} no signal: {why}")
-        return True
-
-    plan = []
-    if base_todo:
-        plan.append("BASELINE")
-    if main_todo:
-        reason = None
-        if blocked:
-            reason = "block"
-        elif not step_rule_ok(candles):
-            reason = "step"
-        else:
-            plan.append("MAIN")
-        if reason:                                      # count each skipped signal once
-            log_signal(mkey)
-            bump(f"skip_{name}_{reason}")
-            log(f"{tag_} MAIN signal skipped by the {reason} rule")
-    if not plan:
+    ok, msg = check_setup(tf, candles)
+    if not ok:
+        log(f"{tag_} no signal: {msg}")
         return True
 
     try:
-        entry, _ask = fetch_quote()                     # a sell enters at the bid
+        bid, ask = fetch_quote()
     except Exception as e:
         log(f"{tag_} pattern matched but quote fetch failed: {e}")
         return False
-    for variant in plan:
-        open_new_trade(tf, entry, ts, variant)
-        log_signal(bkey if variant == "BASELINE" else mkey)
-        log(f"{tag_} {variant} SIGNAL FIRED @ {entry:.2f} ({why})")
+    entry = bid if DIRECTION == "sell" else ask      # sell enters at bid, buy at ask
+
+    for stream in ("BASE", "MAIN"):
+        key = f"{stream}-{name}-{ts}"
+        if signaled(key):
+            continue
+        if open_trades(name, stream):
+            log(f"{tag_} {stream} skipped: trade open")
+            continue
+        if stream == "MAIN":
+            step_ok, step_msg = step_rule(candles)
+            if not step_ok:
+                record_skip(name, "step", ts)
+                log(f"{tag_} MAIN skipped (step rule): {step_msg}")
+                continue
+            blk = get_block(name)
+            if blk and blk["active"]:
+                record_skip(name, "block", ts)
+                log(f"{tag_} MAIN skipped (stop-loss block, count {blk['count']}/{tf['block_size']})")
+                continue
+        open_new_trade(tf, stream, entry, ts)
+        log_signal(key)
+        silent = " [silent]" if stream == "BASE" else ""
+        log(f"{tag_} {stream} SIGNAL FIRED @ {entry:.2f}{silent} ({msg})")
     return True
 
 
-def open_new_trade(tf, entry, signal_time, variant):
-    sl = entry + tf["sl"]
-    tp1 = entry - tf["tps"][0]
-    tp2 = entry - tf["tps"][1] if len(tf["tps"]) > 1 else None
-    trade_id = insert_trade(variant, tf["name"], entry, sl, tp1, tp2, signal_time)
-    if variant != "MAIN":
-        return trade_id                                 # BASELINE is silent
+def open_new_trade(tf, stream, entry, signal_time):
+    sign = 1 if DIRECTION == "buy" else -1
+    sl = entry - sign * tf["sl"]
+    tp1 = entry + sign * tf["tps"][0]
+    tp2 = entry + sign * tf["tps"][1] if len(tf["tps"]) > 1 else None
+    trade_id = insert_trade(stream, tf["name"], entry, sl, tp1, tp2, signal_time)
+    if stream != "MAIN":
+        return
 
+    icon = "🟢" if DIRECTION == "buy" else "🔴"
     lines = [
-        "♦️💲 *SELL SIGNAL*",
+        f"{icon} *{DIRECTION.upper()} SIGNAL*",
         DIVIDER,
         f"📊 *GOLD · {tf['label']}*",
-        f"🛡️ Trade #{trade_id}",
+        f"🆔 Trade #{trade_id}",
         "",
-        f"🎲 Entry: `{entry:.2f}`",
-        f"🚩 SL: `{sl:.2f}`",
+        f"📍 Entry: `{entry:.2f}`",
+        f"🛑 SL: `{sl:.2f}`",
     ]
     if tp2 is None:
-        lines.append(f"🏦 TP: `{tp1:.2f}`")
+        lines.append(f"🎯 TP: `{tp1:.2f}`")
     else:
-        lines += [f"⏳ TP1: `{tp1:.2f}`", f"🏛️ TP2: `{tp2:.2f}`"]
-
+        lines += [f"🎯 TP1: `{tp1:.2f}`", f"🎯 TP2: `{tp2:.2f}`"]
     msg_id = send_telegram("\n".join(lines))
     if msg_id:
         set_msg_id(trade_id, msg_id)
-    return trade_id
 
 
 # ---------------- MONITOR (silent in the log) ----------------
-def on_stop_loss(t):
-    if t.get("variant") == "MAIN":                      # only a real SL from the MAIN stream starts a block
-        start_block(t["timeframe"])
+def after_stop_loss(t):
+    """A MAIN stop-loss (not a breakeven exit) starts the block on that timeframe."""
+    if t["stream"] == "MAIN":
+        start_block(t["timeframe"], int(time.time() * 1000))
+        log(f"{t['timeframe']} MAIN trade #{t['id']} hit stop-loss: {DIRECTION} block started")
 
 
 def monitor():
@@ -558,49 +611,51 @@ def monitor():
     if not trades:
         return
     try:
-        _bid, price = fetch_quote()          # a sell closes at the ask
+        bid, ask = fetch_quote()
     except Exception as e:
         log(f"monitor quote fetch failed: {type(e).__name__}: {str(e)[:150]}")
         return
 
+    is_sell = DIRECTION == "sell"
+    price = ask if is_sell else bid                      # sell closes at ask, buy closes at bid
+
     for t in trades:
         tid = t["id"]
-        hit_sl = price >= t["sl"]
+        hit_sl = price >= t["sl"] if is_sell else price <= t["sl"]
+        reached = (lambda lvl: price <= lvl) if is_sell else (lambda lvl: price >= lvl)
         res = result_line(t, price)
 
-        if t["tp2"] is None:                                   # single-TP (15M)
+        if t["tp2"] is None:                             # single-TP (15M)
             if hit_sl:
                 notify(t, f"❌ *STOP LOSS HIT*\n{tag(t)}\n{res}")
                 close_trade(tid, "SL")
-                on_stop_loss(t)
-            elif price <= t["tp1"]:
-                notify(t, f"🏦 *TP HIT — TRADE CLOSED*\n{tag(t)}\n{res}")
+                after_stop_loss(t)
+            elif reached(t["tp1"]):
+                notify(t, f"🏆 *TP HIT — TRADE CLOSED*\n{tag(t)}\n{res}")
                 close_trade(tid, "TP")
             continue
 
-        if hit_sl:                                             # two-TP (30M, 1H)
+        if hit_sl:                                       # two-TP (30M, 1H)
             if t["tp1_hit"]:
-                notify(t, f"⚖️ *BREAKEVEN — TRADE CLOSED*\n{tag(t)}\n"
+                notify(t, f"➖ *BREAKEVEN — TRADE CLOSED*\n{tag(t)}\n"
                           f"SL (moved to entry after TP1) was hit\n{res}")
-                close_trade(tid, "BREAKEVEN")                  # breakeven does NOT start a block
+                close_trade(tid, "BREAKEVEN")            # not a stop-loss: no block
             else:
-                notify(t, f"🚩 *STOP LOSS HIT*\n{tag(t)}\n{res}")
+                notify(t, f"❌ *STOP LOSS HIT*\n{tag(t)}\n{res}")
                 close_trade(tid, "SL")
-                on_stop_loss(t)
-        elif (not t["tp1_hit"]) and price <= t["tp1"]:
+                after_stop_loss(t)
+        elif (not t["tp1_hit"]) and reached(t["tp1"]):
             tp1_hit(tid, t["entry"])
-            notify(t, f"⏳ *TP1 HIT*\n{tag(t)}\n{res}\n\n"
-                      f"⚖️ SL moved to breakeven\n🏛️ Next: TP2 `{t['tp2']:.2f}`")
-        elif t["tp1_hit"] and price <= t["tp2"]:
-            notify(t, f"🏛️🏦 *TP2 HIT — TRADE CLOSED*\n{tag(t)}\n{res}")
+            notify(t, f"✅ *TP1 HIT*\n{tag(t)}\n{res}\n\n"
+                      f"🔒 SL moved to breakeven\n🎯 Next: TP2 `{t['tp2']:.2f}`")
+        elif t["tp1_hit"] and reached(t["tp2"]):
+            notify(t, f"🏆 *TP2 HIT — TRADE CLOSED*\n{tag(t)}\n{res}")
             close_trade(tid, "TP2")
 
 
 # ---------------- WEEKLY SUMMARY ----------------
-def stat_line(name, s):
-    if name == "15M":
-        return f"Closed: {s['total']}  |  🏦 TP: {s['tp']}  |  🚩 SL: {s['sl']}"
-    return f"Closed: {s['total']}  |  🏛️🏦 TP2: {s['tp2']}  |  ⚖️ BE: {s['be']}  |  🚩 SL: {s['sl']}"
+def fmt_stats(s):
+    return f"Closed {s['total']} | 🏆 TP {s['tp'] + s['tp2']} | ➖ BE {s['be']} | ❌ SL {s['sl']}"
 
 
 def weekly_summary():
@@ -613,31 +668,50 @@ def weekly_summary():
     if now - since < timedelta(days=7):
         return
 
-    parts = [f"📊 *WEEKLY SUMMARY*\n{DIVIDER}"]
+    parts = [f"📊 *WEEKLY SUMMARY · {DIRECTION.upper()}*\n{DIVIDER}"]
     for tf in TIMEFRAMES:
         n = tf["name"]
         parts.append(
-            f"\n*GOLD · {tf['label']}*\n"
-            f"New rules: {stat_line(n, stats(since, n, 'MAIN'))}\n"
-            f"Baseline: {stat_line(n, stats(since, n, 'BASELINE'))}\n"
-            f"Skipped: block {get_meta(f'skip_{n}_block') or 0}  |  step rule {get_meta(f'skip_{n}_step') or 0}")
-        set_meta(f"skip_{n}_block", 0)
-        set_meta(f"skip_{n}_step", 0)
+            f"\n*GOLD · {n}*\n"
+            f"MAIN: {fmt_stats(stats(since, n, 'MAIN'))}\n"
+            f"BASELINE: {fmt_stats(stats(since, n, 'BASE'))}\n"
+            f"Skipped: step rule {count_skips(since, n, 'step')} | block {count_skips(since, n, 'block')}"
+        )
     send_telegram("\n".join(parts))
     set_meta("last_summary_sent", now.isoformat())
 
 
 # ---------------- MAIN LOOP ----------------
+def prepare_db_path(default_name):
+    global DB_PATH
+    folder = os.path.dirname(DB_PATH)
+    if not folder:
+        return
+    if not os.path.isdir(folder):
+        log(f"[DB WARNING] folder {folder} does not exist, so the volume is not mounted there. "
+            f"Using {default_name} instead (NOT saved across redeploys)")
+        DB_PATH = default_name
+    elif not os.access(folder, os.W_OK):
+        log(f"[DB WARNING] folder {folder} exists but is not writable. "
+            f"Using {default_name} instead (NOT saved across redeploys)")
+        DB_PATH = default_name
+
+
 def main():
-    global TOKEN, CHAT, DB_PATH, COMMANDS_ENABLED, API_KEY, API_SECRET, API_PASS
-    TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN_EXCHANGE") or os.environ["TELEGRAM_BOT_TOKEN"]
-    CHAT = os.environ["TELEGRAM_CHAT_ID_EXCHANGE"]
-    DB_PATH = os.environ.get("DB_PATH_EXCHANGE", "gold_exchange.db")
-    API_KEY = os.environ["BITGET_API_KEY"]
-    API_SECRET = os.environ["BITGET_API_SECRET"]
-    API_PASS = os.environ["BITGET_API_PASSPHRASE"]
-    COMMANDS_ENABLED = bool(os.environ.get("TELEGRAM_BOT_TOKEN_EXCHANGE")) and \
-        os.environ.get("TELEGRAM_BOT_TOKEN_EXCHANGE") != os.environ.get("TELEGRAM_BOT_TOKEN")
+    global TOKEN, CHAT, DB_PATH, COMMANDS_ENABLED, API_KEY, API_SECRET, API_PASS, DIRECTION, CANDLE_SIDE
+    DIRECTION = env("BOT_DIRECTION").lower()
+    if DIRECTION not in ("sell", "buy"):
+        raise SystemExit("BOT_DIRECTION must be 'sell' or 'buy'")
+    TOKEN = env("TELEGRAM_BOT_TOKEN", "TELEGRAM_BOT_TOKEN_EXCHANGE")
+    CHAT = env("TELEGRAM_CHAT_ID", "TELEGRAM_CHAT_ID_EXCHANGE")
+    DB_PATH = env("DB_PATH", default=f"gold_{DIRECTION}.db")
+    API_KEY = env("BITGET_API_KEY")
+    API_SECRET = env("BITGET_API_SECRET")
+    API_PASS = env("BITGET_API_PASSPHRASE")
+    CANDLE_SIDE = env("CANDLE_SIDE", default=DIRECTION).lower()
+    COMMANDS_ENABLED = os.environ.get("ENABLE_COMMANDS", "").lower() == "true"
+
+    prepare_db_path(f"gold_{DIRECTION}.db")
     init_db()
     log(f"Database file: {DB_PATH}")
 
@@ -645,8 +719,8 @@ def main():
         log("No data source reachable, retrying in 60s")
         time.sleep(60)
 
-    send_telegram(f"✅ *Bot started* {SYMBOL}")
-    log("CFD sell-only bot running: scanning 15M, 30M, 1H (BASELINE + MAIN streams)")
+    send_telegram(f"✅ *Gold CFD {DIRECTION.upper()} bot started*\n15M · 30M · 1H\nData: Bitget CFD {SYMBOL}")
+    log(f"CFD {DIRECTION} bot running: scanning 15M, 30M, 1H (MAIN + BASELINE streams)")
 
     last_scan = {t["name"]: None for t in TIMEFRAMES}
     last_summary = 0
